@@ -1,14 +1,15 @@
 
 import os
+import re
 import json
 import time
-import logging
 import html
-import mimetypes
-import re
 import random
+import logging
+import mimetypes
 from io import BytesIO
 from collections import defaultdict
+from urllib.parse import quote
 
 import requests
 
@@ -18,52 +19,67 @@ from publisher import publish_album
 from license_checker import check_image_license
 
 
-VERSION = "2.2"
+VERSION = "2.3"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
 
-TEST_MODE = os.getenv("TEST_MODE", "true").strip().lower() in {
-    "true", "1", "yes", "on"
-}
+TEST_MODE = os.getenv(
+    "TEST_MODE", "true"
+).strip().lower() in {"true", "1", "yes", "on"}
 
 HISTORY_FILE = "published.json"
 
-OPENVERSE_URL = "https://api.openverse.org/v1/images/"
 COMMONS_URL = "https://commons.wikimedia.org/w/api.php"
+
+ALBUM_SIZE = 5
 
 MAX_POSTS_PER_RUN = max(
     1, min(10, int(os.getenv("MAX_POSTS_PER_RUN", "10")))
 )
 
-ALBUM_SIZE = 5
-MAX_PER_CATEGORY_PER_RUN = 3
-MAX_SEARCH_TERMS_PER_RUN = 12
-MAX_CANDIDATES_PER_QUERY = 20
+# تعداد جست‌وجو در هر اجرا محدود شده تا فشار به Wikimedia کم شود.
+MAX_SEARCH_TERMS_PER_RUN = 2
 
-POST_DELAY_SECONDS = 2
-REQUEST_TIMEOUT = 60
-DISCOVERY_TIMEOUT = 20
+MAX_CANDIDATES_PER_QUERY = 30
 MAX_IMAGE_BYTES = 9_500_000
+
+REQUEST_TIMEOUT = 45
+POST_DELAY_SECONDS = 3
+SEARCH_DELAY_SECONDS = 10
 
 MIN_IMAGE_WIDTH = 500
 MIN_IMAGE_HEIGHT = 350
 MIN_IMAGE_AREA = 350_000
-MIN_ASPECT_RATIO = 0.35
-MAX_ASPECT_RATIO = 3.2
 
-UNKNOWN_CREATORS = {
-    "",
-    "نامشخص",
-    "unknown",
-    "anonymous",
-    "not known",
-    "n/a",
-}
+MAX_PER_CATEGORY_PER_RUN = 3
 
-ALLOWED_OPENVERSE_LICENSES = {
-    "cc0", "pdm", "by", "by-sa"
-}
+RATE_LIMITED = False
+
+SEARCH_TERMS = [
+    "graphic design poster",
+    "logo design",
+    "typography poster",
+    "packaging design",
+    "editorial illustration",
+    "brand identity",
+    "minimal poster",
+    "book cover design",
+    "graphic illustration",
+    "3D typography",
+    "album cover design",
+    "infographic design",
+    "print design",
+    "geometric design",
+    "visual communication",
+    "Swiss style poster",
+    "experimental typography",
+    "creative branding",
+    "modern editorial design",
+    "poster illustration",
+    "minimalist logo",
+    "graphic art",
+]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,70 +88,19 @@ logging.basicConfig(
 
 log = logging.getLogger("south-graphics")
 
+session = requests.Session()
 
-SEARCH_TERMS = [
-    "graphic design poster",
-    "logo visual identity design",
-    "typography poster",
-    "packaging design",
-    "editorial illustration",
-    "brand identity",
-    "minimal poster design",
-    "book cover graphic design",
-    "illustration design",
-    "3d typography",
-    "album cover design",
-    "infographic design",
-    "print design",
-    "geometric graphic design",
-    "art direction graphic design",
-    "Japanese graphic design",
-    "Swiss style poster",
-    "experimental typography",
-    "creative branding",
-    "modern editorial design",
-    "visual communication design",
-    "poster illustration",
-    "graphic identity",
-    "minimalist logo",
-]
-
+session.headers.update({
+    "User-Agent": (
+        "SouthGraphicsPublisher/2.3 "
+        "(educational graphic design image publisher; "
+        "contact: south-graphics GitHub repository)"
+    ),
+    "Accept": "application/json",
+})
 
 # ==================================================
-# HISTORY
-# ==================================================
-
-def load_history():
-    try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        return set(data if isinstance(data, list) else [])
-
-    except FileNotFoundError:
-        return set()
-
-    except json.JSONDecodeError:
-        log.warning("History file is damaged.")
-        return set()
-
-
-def save_history(history):
-    temporary_file = HISTORY_FILE + ".tmp"
-
-    with open(temporary_file, "w", encoding="utf-8") as file:
-        json.dump(
-            sorted(history),
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
-
-    os.replace(temporary_file, HISTORY_FILE)
-
-
-# ==================================================
-# TEXT
+# TEXT HELPERS
 # ==================================================
 
 def clean(value):
@@ -174,48 +139,58 @@ def clean_title(value):
     )
 
     title = title.replace("_", " ")
-    title = re.sub(r"\s+", " ", title)
 
-    return title.strip(" -_.")
-
-
-def good_description(value):
-    text = clean(value)
-
-    if len(text) < 35 or len(text) > 3000:
-        return False
-
-    lower = text.lower()
-
-    bad_phrases = [
-        "no description",
-        "no information",
-        "not available",
-        "unknown description",
-        "upload your own",
-        "click here",
-        "all rights reserved",
-        "wikimedia commons",
-    ]
-
-    if any(phrase in lower for phrase in bad_phrases):
-        return False
-
-    return len(set(text)) >= 8
+    return re.sub(r"\s+", " ", title).strip(" -_.")
 
 
 def translate_safely(value):
-    text = clean(value)
+    value = clean(value)
 
-    if not text:
+    if not value:
         return ""
 
     try:
-        return clean(translate_text(text))
+        return clean(translate_text(value))
 
     except Exception as exc:
         log.warning("Translation failed: %s", exc)
         return ""
+
+
+# ==================================================
+# HISTORY
+# ==================================================
+
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data, list):
+            return set(data)
+
+        return set()
+
+    except FileNotFoundError:
+        return set()
+
+    except Exception as exc:
+        log.warning("Could not read history: %s", exc)
+        return set()
+
+
+def save_history(history):
+    temporary_file = HISTORY_FILE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(
+            sorted(history),
+            file,
+            ensure_ascii=False,
+            indent=2
+        )
+
+    os.replace(temporary_file, HISTORY_FILE)
 
 
 # ==================================================
@@ -241,7 +216,7 @@ def image_dimensions_ok(width, height):
 
     ratio = width / height
 
-    return MIN_ASPECT_RATIO <= ratio <= MAX_ASPECT_RATIO
+    return 0.35 <= ratio <= 3.2
 
 
 def image_quality_score(item):
@@ -257,45 +232,24 @@ def image_quality_score(item):
     if len(clean(item.get("title"))) > 12:
         score += 3
 
-    if good_description(item.get("description")):
-        score += 3
+    if len(clean(item.get("description"))) > 35:
+        score += 2
 
-    if clean(item.get("creator")).lower() not in UNKNOWN_CREATORS:
+    if clean(item.get("creator")):
         score += 2
 
     return score
 
 
 # ==================================================
-# LICENSE
+# LICENSE CHECK
 # ==================================================
-
-def normalize_openverse_license(item):
-    code = clean(item.get("license")).lower()
-    version = clean(item.get("license_version"))
-
-    if code == "cc0":
-        return "CC0"
-
-    if code == "pdm":
-        return "PDM"
-
-    if code == "by":
-        return "CC BY " + (version or "4.0")
-
-    if code == "by-sa":
-        return "CC BY-SA " + (version or "4.0")
-
-    return ""
-
 
 def check_permission_metadata(item):
     if not isinstance(item, dict):
         return False
 
-    creator = clean(item.get("creator"))
-
-    if creator.lower() in UNKNOWN_CREATORS:
+    if not clean(item.get("creator")):
         return False
 
     if not clean(item.get("source_url")):
@@ -308,103 +262,78 @@ def check_permission_metadata(item):
 
     if not result.get("allowed"):
         fallback = dict(item)
-        fallback["license"] = clean(item.get("license_url"))
+        fallback["license"] = item.get("license_url", "")
+
         result = check_image_license(fallback)
 
     if not result.get("allowed"):
         return False
 
     item["license_check"] = result
+
     return True
 
 
 # ==================================================
-# OPENVERSE
+# WIKIMEDIA COMMONS REQUEST
 # ==================================================
 
-def make_openverse_item(raw, query):
-    license_code = clean(raw.get("license")).lower()
+def commons_request(params):
+    global RATE_LIMITED
 
-    if license_code not in ALLOWED_OPENVERSE_LICENSES:
-        return None
+    if RATE_LIMITED:
+        return {}
 
-    width = raw.get("width")
-    height = raw.get("height")
+    try:
+        response = session.get(
+            COMMONS_URL,
+            params=params,
+            timeout=REQUEST_TIMEOUT
+        )
 
-    if not image_dimensions_ok(width, height):
-        return None
+        if response.status_code == 429:
+            RATE_LIMITED = True
 
-    image_id = clean(raw.get("id"))
+            retry_after = response.headers.get("Retry-After")
 
-    if not image_id:
-        return None
+            log.warning(
+                "Wikimedia rate limit reached. "
+                "Retry-After: %s. Stopping searches for this run.",
+                retry_after or "not provided"
+            )
 
-    image_url = (
-        clean(raw.get("url"))
-        or clean(raw.get("thumbnail"))
-    )
+            return {}
 
-    title = clean_title(raw.get("title"))
+        response.raise_for_status()
 
-    if not image_url or not title:
-        return None
+        data = response.json()
 
-    item = {
-        "id": "openverse:" + image_id,
-        "title": title,
-        "description": clean(raw.get("description")),
-        "creator": clean(raw.get("creator")),
-        "license": normalize_openverse_license(raw),
-        "license_url": clean(raw.get("license_url")),
-        "source_url": clean(raw.get("foreign_landing_url")),
-        "image_url": image_url,
-        "source": "Openverse",
-        "query": query,
-        "width": width,
-        "height": height,
-    }
+        if "error" in data:
+            log.warning(
+                "Wikimedia API returned an error: %s",
+                data["error"]
+            )
+            return {}
 
-    if not check_permission_metadata(item):
-        return None
+        return data
 
-    return item
+    except requests.RequestException as exc:
+        log.warning("Wikimedia request failed: %s", exc)
+        return {}
 
-
-def openverse_search_many(query, history):
-    params = {
-        "q": query,
-        "page_size": 50,
-        "page": 1,
-    }
-
-    response = requests.get(
-        OPENVERSE_URL,
-        params=params,
-        timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": f"SouthGraphicsBot/{VERSION}"},
-    )
-
-    response.raise_for_status()
-
-    found = []
-
-    for raw in response.json().get("results", []):
-        item = make_openverse_item(raw, query)
-
-        if item and item["id"] not in history:
-            found.append(item)
-
-        if len(found) >= MAX_CANDIDATES_PER_QUERY:
-            break
-
-    return found
+    except ValueError as exc:
+        log.warning("Invalid Wikimedia response: %s", exc)
+        return {}
 
 
 # ==================================================
-# WIKIMEDIA COMMONS
+# COMMONS SEARCH
 # ==================================================
 
-def commons_search_many(query, history):
+def commons_search(query, history):
+    if RATE_LIMITED:
+        return []
+
     params = {
         "action": "query",
         "format": "json",
@@ -417,25 +346,22 @@ def commons_search_many(query, history):
         "iiurlwidth": 1600,
     }
 
-    response = requests.get(
-        COMMONS_URL,
-        params=params,
-        timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": f"SouthGraphicsBot/{VERSION}"},
+    data = commons_request(params)
+
+    pages = (
+        data.get("query", {}).get("pages", {})
+        if data else {}
     )
 
-    response.raise_for_status()
-
-    pages = response.json().get(
-        "query", {}
-    ).get("pages", {})
-
     found = []
+
+    rejected = defaultdict(int)
 
     for page in pages.values():
         info_list = page.get("imageinfo") or []
 
         if not info_list:
+            rejected["missing_image_info"] += 1
             continue
 
         info = info_list[0]
@@ -445,16 +371,19 @@ def commons_search_many(query, history):
         height = info.get("height")
 
         if not image_dimensions_ok(width, height):
+            rejected["low_image_quality"] += 1
             continue
 
-        page_id = clean(page.get("pageid"))
+        page_id = str(page.get("pageid") or "").strip()
 
         if not page_id:
+            rejected["missing_id"] += 1
             continue
 
         image_id = "commons:" + page_id
 
         if image_id in history:
+            rejected["already_published"] += 1
             continue
 
         license_name = clean(
@@ -482,13 +411,14 @@ def commons_search_many(query, history):
         )
 
         if not image_url or not title:
+            rejected["missing_image_or_title"] += 1
             continue
 
         source_title = page.get("title", "").replace(" ", "_")
 
         source_url = (
             "https://commons.wikimedia.org/wiki/"
-            + requests.utils.quote(source_title)
+            + quote(source_title, safe=":_")
         )
 
         item = {
@@ -507,6 +437,7 @@ def commons_search_many(query, history):
         }
 
         if not check_permission_metadata(item):
+            rejected["license_or_attribution"] += 1
             continue
 
         found.append(item)
@@ -514,11 +445,18 @@ def commons_search_many(query, history):
         if len(found) >= MAX_CANDIDATES_PER_QUERY:
             break
 
+    log.info(
+        "Commons '%s': %d candidates | rejected: %s",
+        query,
+        len(found),
+        dict(rejected)
+    )
+
     return found
 
 
 # ==================================================
-# COLLECT CANDIDATES
+# COLLECT
 # ==================================================
 
 def collect_candidates(history):
@@ -526,62 +464,29 @@ def collect_candidates(history):
 
     terms = SEARCH_TERMS[:]
     random.shuffle(terms)
+
     terms = terms[:MAX_SEARCH_TERMS_PER_RUN]
 
-    for query in terms:
-        if len(candidates) >= 300:
+    for index, query in enumerate(terms):
+        if RATE_LIMITED:
             break
 
-        current_history = history | set(candidates)
+        current_history = history | set(candidates.keys())
 
-        try:
-            items = openverse_search_many(
-                query,
-                current_history
-            )
+        items = commons_search(query, current_history)
 
-            for item in items:
-                candidates.setdefault(item["id"], item)
+        for item in items:
+            candidates.setdefault(item["id"], item)
 
-            log.info(
-                "Openverse '%s': %d candidates",
-                query,
-                len(items)
-            )
-
-        except Exception as exc:
-            log.warning(
-                "Openverse error for '%s': %s",
-                query,
-                exc
-            )
-
-        current_history = history | set(candidates)
-
-        try:
-            items = commons_search_many(
-                query,
-                current_history
-            )
-
-            for item in items:
-                candidates.setdefault(item["id"], item)
-
-            log.info(
-                "Commons '%s': %d candidates",
-                query,
-                len(items)
-            )
-
-        except Exception as exc:
-            log.warning(
-                "Commons error for '%s': %s",
-                query,
-                exc
-            )
+        if index < len(terms) - 1 and not RATE_LIMITED:
+            time.sleep(SEARCH_DELAY_SECONDS)
 
     pool = list(candidates.values())
-    pool.sort(key=image_quality_score, reverse=True)
+
+    pool.sort(
+        key=image_quality_score,
+        reverse=True
+    )
 
     log.info(
         "Collected %d unique eligible images.",
@@ -597,13 +502,13 @@ def collect_candidates(history):
 
 def get_category(item):
     try:
-        return clean(
-            categorize(
-                item.get("query", ""),
-                item.get("title", ""),
-                item.get("description", "")
-            )
-        ) or "طراحی گرافیک"
+        result = categorize(
+            item.get("query", ""),
+            item.get("title", ""),
+            item.get("description", "")
+        )
+
+        return clean(result) or "طراحی گرافیک"
 
     except Exception as exc:
         log.warning("Categorization failed: %s", exc)
@@ -616,12 +521,16 @@ def build_albums(candidates):
     for item in candidates:
         category = get_category(item)
         item["category"] = category
+
         categories[category].append(item)
 
     albums = []
 
     for category, items in categories.items():
-        items.sort(key=image_quality_score, reverse=True)
+        items.sort(
+            key=image_quality_score,
+            reverse=True
+        )
 
         unique_items = []
         seen_urls = set()
@@ -646,23 +555,23 @@ def build_albums(candidates):
 
     random.shuffle(albums)
 
-    log.info("Created %d five-image albums.", len(albums))
+    log.info(
+        "Created %d albums with exactly five images.",
+        len(albums)
+    )
 
     return albums
 
 
 # ==================================================
-# DOWNLOAD
+# DOWNLOAD IMAGES
 # ==================================================
 
 def download_image(image_url):
-    response = requests.get(
+    response = session.get(
         image_url,
         timeout=REQUEST_TIMEOUT,
-        stream=True,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot)"
-        },
+        stream=True
     )
 
     try:
@@ -684,12 +593,14 @@ def download_image(image_url):
                 content.extend(chunk)
 
             if len(content) > MAX_IMAGE_BYTES:
-                raise ValueError("Image exceeds upload size limit.")
+                raise ValueError("Image exceeds size limit.")
 
         if not content:
             raise ValueError("Downloaded image is empty.")
 
-        extension = mimetypes.guess_extension(content_type) or ".jpg"
+        extension = mimetypes.guess_extension(
+            content_type
+        ) or ".jpg"
 
         if extension == ".jpe":
             extension = ".jpg"
@@ -731,9 +642,11 @@ def download_album_images(album):
 
 def build_album_caption(album):
     images = album["images"]
-    category = clean(album["category"])
 
-    first_title = clean_title(images[0].get("title"))
+    first_title = clean_title(
+        images[0].get("title")
+    )
+
     translated_title = translate_safely(first_title)
 
     title = (
@@ -741,6 +654,8 @@ def build_album_caption(album):
         or first_title
         or "مجموعه طراحی گرافیک"
     )
+
+    category = clean(album["category"])
 
     parts = [
         f"🎨 <b>{html.escape(title)}</b>",
@@ -751,8 +666,8 @@ def build_album_caption(album):
 
     for index, item in enumerate(images, start=1):
         creator = clean(item.get("creator"))
-        source_url = clean(item.get("source_url"))
         item_title = clean_title(item.get("title"))
+        source_url = clean(item.get("source_url"))
 
         if len(item_title) > 40:
             item_title = item_title[:37] + "..."
@@ -785,8 +700,8 @@ def build_album_caption(album):
         ]
 
         for index, item in enumerate(images, start=1):
-            source_url = clean(item.get("source_url"))
             creator = clean(item.get("creator"))
+            source_url = clean(item.get("source_url"))
 
             line = f"{index}. {html.escape(creator)}"
 
@@ -801,9 +716,7 @@ def build_album_caption(album):
         caption = "\n".join(parts)
 
     if len(caption) > 1024:
-        raise ValueError(
-            "Caption exceeds Telegram's 1024-character limit."
-        )
+        raise ValueError("Caption exceeds Telegram's limit.")
 
     return caption
 
@@ -829,7 +742,7 @@ def test_album(album):
             album["category"],
             len(images),
             total_bytes,
-            len(caption),
+            len(caption)
         )
 
         for index, item in enumerate(
@@ -841,7 +754,7 @@ def test_album(album):
                 index,
                 item.get("title"),
                 item.get("source"),
-                item.get("license"),
+                item.get("license")
             )
 
         return True
@@ -857,19 +770,25 @@ def test_album(album):
 
 def publish_one_album(album):
     images = download_album_images(album)
-    caption = build_album_caption(album)
 
     try:
+        caption = build_album_caption(album)
+
         result = publish_album(
             images=images,
             caption=caption,
             bot_token=BOT_TOKEN,
-            channel_id=CHANNEL_ID,
+            channel_id=CHANNEL_ID
         )
+
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                "Publisher returned an invalid response."
+            )
 
         if not result.get("success"):
             raise RuntimeError(
-                "Album publication was not confirmed."
+                "Telegram did not confirm publication."
             )
 
         if result.get("count") != ALBUM_SIZE:
@@ -907,6 +826,12 @@ def main():
 
     candidates = collect_candidates(history)
 
+    if RATE_LIMITED:
+        log.warning(
+            "Wikimedia rate limit detected. "
+            "This run stopped safely."
+        )
+
     if not candidates:
         log.warning("No eligible images were found.")
         return
@@ -922,6 +847,7 @@ def main():
     tested = 0
     published = 0
     failed = 0
+
     category_counts = {}
 
     for album in albums:
@@ -966,15 +892,12 @@ def main():
                     "Messages: %s",
                     published,
                     category,
-                    result.get("message_ids"),
+                    result.get("message_ids")
                 )
 
             category_counts[category] = (
                 category_counts.get(category, 0) + 1
             )
-
-            if TEST_MODE and tested >= MAX_POSTS_PER_RUN:
-                break
 
             time.sleep(POST_DELAY_SECONDS)
 
@@ -982,8 +905,7 @@ def main():
             failed += 1
 
             log.exception(
-                "Album processing failed. Category: %s | Error: %s",
-                category,
+                "Album processing failed: %s",
                 exc
             )
 
@@ -993,7 +915,7 @@ def main():
             "Candidates: %d | Failures: %d",
             tested,
             len(candidates),
-            failed,
+            failed
         )
 
         log.info(
@@ -1007,7 +929,7 @@ def main():
             published,
             published * ALBUM_SIZE,
             len(candidates),
-            failed,
+            failed
         )
 
 
