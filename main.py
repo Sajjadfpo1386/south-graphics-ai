@@ -1,4 +1,4 @@
-```python
+
 import os
 import json
 import time
@@ -18,44 +18,38 @@ from publisher import publish_album
 from license_checker import check_image_license
 
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
+
+TEST_MODE = os.getenv("TEST_MODE", "true").strip().lower() in {
+    "true", "1", "yes", "on"
+}
 
 HISTORY_FILE = "published.json"
 
 OPENVERSE_URL = "https://api.openverse.org/v1/images/"
 COMMONS_URL = "https://commons.wikimedia.org/w/api.php"
 
-# تعداد آلبوم‌ها در هر اجرا
 MAX_POSTS_PER_RUN = max(
     1,
     min(10, int(os.getenv("MAX_POSTS_PER_RUN", "10")))
 )
 
-# هر آلبوم دقیقاً ۵ تصویر دارد.
 ALBUM_SIZE = 5
-
-# حداکثر تعداد آلبوم از هر دسته
 MAX_PER_CATEGORY_PER_RUN = 3
-
-# تعداد عبارت‌های جست‌وجو در هر اجرا
 MAX_SEARCH_TERMS_PER_RUN = 12
-
-# تعداد تصاویر قابل دریافت از هر عبارت
 MAX_CANDIDATES_PER_QUERY = 20
 
 POST_DELAY_SECONDS = 2
 REQUEST_TIMEOUT = 60
 DISCOVERY_TIMEOUT = 20
-
 MAX_IMAGE_BYTES = 9_500_000
 
 MIN_IMAGE_WIDTH = 500
 MIN_IMAGE_HEIGHT = 350
 MIN_IMAGE_AREA = 350_000
-
 MIN_ASPECT_RATIO = 0.35
 MAX_ASPECT_RATIO = 3.2
 
@@ -117,34 +111,23 @@ SEARCH_TERMS = [
 
 def load_history():
     try:
-        with open(
-            HISTORY_FILE,
-            "r",
-            encoding="utf-8"
-        ) as file:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
 
-        if isinstance(data, list):
-            return set(data)
-
-        return set()
+        return set(data if isinstance(data, list) else [])
 
     except FileNotFoundError:
         return set()
 
     except json.JSONDecodeError:
-        log.warning("History file is damaged. Starting with empty history.")
+        log.warning("History file is damaged.")
         return set()
 
 
 def save_history(history):
     temporary_file = HISTORY_FILE + ".tmp"
 
-    with open(
-        temporary_file,
-        "w",
-        encoding="utf-8"
-    ) as file:
+    with open(temporary_file, "w", encoding="utf-8") as file:
         json.dump(
             sorted(history),
             file,
@@ -156,7 +139,7 @@ def save_history(history):
 
 
 # --------------------------------------------------
-# TEXT CLEANING
+# TEXT
 # --------------------------------------------------
 
 def clean(value):
@@ -168,11 +151,7 @@ def clean(value):
         text
     )
 
-    text = re.sub(
-        r"(?s)<[^>]*>",
-        " ",
-        text
-    )
+    text = re.sub(r"(?s)<[^>]*>", " ", text)
 
     for _ in range(3):
         decoded = html.unescape(text)
@@ -239,12 +218,7 @@ def translate_safely(value):
         return ""
 
     try:
-        translated = clean(translate_text(text))
-
-        if len(translated) < 2:
-            return ""
-
-        return translated
+        return clean(translate_text(text))
 
     except Exception as exc:
         log.warning("Translation failed: %s", exc)
@@ -263,9 +237,6 @@ def image_dimensions_ok(width, height):
     except (TypeError, ValueError):
         return False
 
-    if width <= 0 or height <= 0:
-        return False
-
     if width < MIN_IMAGE_WIDTH:
         return False
 
@@ -277,13 +248,7 @@ def image_dimensions_ok(width, height):
 
     ratio = width / height
 
-    if ratio < MIN_ASPECT_RATIO:
-        return False
-
-    if ratio > MAX_ASPECT_RATIO:
-        return False
-
-    return True
+    return MIN_ASPECT_RATIO <= ratio <= MAX_ASPECT_RATIO
 
 
 def image_quality_score(item):
@@ -294,10 +259,7 @@ def image_quality_score(item):
     except (TypeError, ValueError):
         return 0
 
-    score = min(
-        (width * height) / 1_000_000,
-        20
-    )
+    score = min((width * height) / 1_000_000, 20)
 
     if len(clean(item.get("title"))) > 12:
         score += 3
@@ -312,18 +274,10 @@ def image_quality_score(item):
 
 
 # --------------------------------------------------
-# LICENSE
+# LICENSE METADATA
 # --------------------------------------------------
 
 def normalize_openverse_license(item):
-    """
-    Openverse uses short license codes such as:
-    cc0, pdm, by, by-sa.
-
-    Convert them into a format understood by
-    the project's license_checker.py.
-    """
-
     code = clean(item.get("license")).lower()
     version = clean(item.get("license_version"))
 
@@ -343,12 +297,6 @@ def normalize_openverse_license(item):
 
 
 def check_permission_metadata(item):
-    """
-    This checks the recorded license metadata.
-    It does not independently prove ownership
-    or legal permission from the creator.
-    """
-
     if not isinstance(item, dict):
         return False
 
@@ -360,29 +308,20 @@ def check_permission_metadata(item):
     if not clean(item.get("source_url")):
         return False
 
-    license_value = clean(item.get("license"))
-
-    if not license_value:
+    if not clean(item.get("license")):
         return False
 
     result = check_image_license(item)
 
     if not result.get("allowed"):
-        # Try the original license URL if the
-        # displayed license name was not recognized.
         fallback = dict(item)
-
-        fallback["license"] = clean(
-            item.get("license_url")
-        )
-
+        fallback["license"] = clean(item.get("license_url"))
         result = check_image_license(fallback)
 
     if not result.get("allowed"):
         return False
 
     item["license_check"] = result
-
     return True
 
 
@@ -391,9 +330,7 @@ def check_permission_metadata(item):
 # --------------------------------------------------
 
 def make_openverse_item(raw, query):
-    license_code = clean(
-        raw.get("license")
-    ).lower()
+    license_code = clean(raw.get("license")).lower()
 
     if license_code not in ALLOWED_OPENVERSE_LICENSES:
         return None
@@ -414,31 +351,19 @@ def make_openverse_item(raw, query):
         or clean(raw.get("thumbnail"))
     )
 
-    if not image_url:
-        return None
-
     title = clean_title(raw.get("title"))
 
-    if not title:
-        return None
-
-    creator = clean(raw.get("creator"))
-
-    license_name = normalize_openverse_license(raw)
-
-    if not license_name:
+    if not image_url or not title:
         return None
 
     item = {
         "id": "openverse:" + image_id,
         "title": title,
         "description": clean(raw.get("description")),
-        "creator": creator,
-        "license": license_name,
+        "creator": clean(raw.get("creator")),
+        "license": normalize_openverse_license(raw),
         "license_url": clean(raw.get("license_url")),
-        "source_url": clean(
-            raw.get("foreign_landing_url")
-        ),
+        "source_url": clean(raw.get("foreign_landing_url")),
         "image_url": image_url,
         "source": "Openverse",
         "query": query,
@@ -463,27 +388,18 @@ def openverse_search_many(query, history):
         OPENVERSE_URL,
         params=params,
         timeout=DISCOVERY_TIMEOUT,
-        headers={
-            "User-Agent": f"SouthGraphicsBot/{VERSION}"
-        },
+        headers={"User-Agent": f"SouthGraphicsBot/{VERSION}"},
     )
 
     response.raise_for_status()
 
-    results = response.json().get("results", [])
-
     found = []
 
-    for raw in results:
+    for raw in response.json().get("results", []):
         item = make_openverse_item(raw, query)
 
-        if not item:
-            continue
-
-        if item["id"] in history:
-            continue
-
-        found.append(item)
+        if item and item["id"] not in history:
+            found.append(item)
 
         if len(found) >= MAX_CANDIDATES_PER_QUERY:
             break
@@ -513,10 +429,7 @@ def commons_search_many(query, history):
         params=params,
         timeout=DISCOVERY_TIMEOUT,
         headers={
-            "User-Agent": (
-                f"SouthGraphicsBot/{VERSION} "
-                "(graphic design discovery)"
-            )
+            "User-Agent": f"SouthGraphicsBot/{VERSION}"
         },
     )
 
@@ -573,14 +486,11 @@ def commons_search_many(query, history):
             info.get("thumburl") or info.get("url")
         )
 
-        if not image_url:
-            continue
-
         title = clean_title(
             page.get("title", "").replace("File:", "")
         )
 
-        if not title:
+        if not image_url or not title:
             continue
 
         source_title = page.get("title", "").replace(" ", "_")
@@ -617,7 +527,7 @@ def commons_search_many(query, history):
 
 
 # --------------------------------------------------
-# COLLECT CANDIDATES
+# COLLECT
 # --------------------------------------------------
 
 def collect_candidates(history):
@@ -625,7 +535,6 @@ def collect_candidates(history):
 
     terms = SEARCH_TERMS[:]
     random.shuffle(terms)
-
     terms = terms[:MAX_SEARCH_TERMS_PER_RUN]
 
     for query in terms:
@@ -634,7 +543,6 @@ def collect_candidates(history):
 
         current_history = history | set(candidates)
 
-        # Openverse
         try:
             items = openverse_search_many(
                 query,
@@ -642,10 +550,7 @@ def collect_candidates(history):
             )
 
             for item in items:
-                candidates.setdefault(
-                    item["id"],
-                    item
-                )
+                candidates.setdefault(item["id"], item)
 
             log.info(
                 "Openverse '%s': %d candidates",
@@ -660,23 +565,19 @@ def collect_candidates(history):
                 exc
             )
 
-        # Wikimedia Commons
-        try:
-            current_history = history | set(candidates)
+        current_history = history | set(candidates)
 
+        try:
             items = commons_search_many(
                 query,
                 current_history
             )
 
             for item in items:
-                candidates.setdefault(
-                    item["id"],
-                    item
-                )
+                candidates.setdefault(item["id"], item)
 
             log.info(
-                "Wikimedia '%s': %d candidates",
+                "Commons '%s': %d candidates",
                 query,
                 len(items)
             )
@@ -689,72 +590,45 @@ def collect_candidates(history):
             )
 
     pool = list(candidates.values())
+    pool.sort(key=image_quality_score, reverse=True)
 
-    pool.sort(
-        key=image_quality_score,
-        reverse=True
-    )
-
-    log.info(
-        "Collected %d unique eligible images.",
-        len(pool)
-    )
+    log.info("Collected %d unique eligible images.", len(pool))
 
     return pool
 
 
 # --------------------------------------------------
-# CATEGORY
+# CATEGORIZATION AND ALBUMS
 # --------------------------------------------------
 
 def get_category(item):
-    query = item.get("query") or "graphic design"
-
     try:
-        result = clean(
+        return clean(
             categorize(
-                query,
+                item.get("query", ""),
                 item.get("title", ""),
                 item.get("description", "")
             )
-        )
-
-        return result or "طراحی گرافیک"
+        ) or "طراحی گرافیک"
 
     except Exception as exc:
-        log.warning(
-            "Categorization failed for '%s': %s",
-            item.get("title"),
-            exc
-        )
-
+        log.warning("Categorization failed: %s", exc)
         return "طراحی گرافیک"
 
-
-# --------------------------------------------------
-# BUILD FIVE-IMAGE ALBUMS
-# --------------------------------------------------
 
 def build_albums(candidates):
     categories = defaultdict(list)
 
     for item in candidates:
         category = get_category(item)
-
         item["category"] = category
-
         categories[category].append(item)
 
     albums = []
 
     for category, items in categories.items():
-        # Higher-quality images first.
-        items.sort(
-            key=image_quality_score,
-            reverse=True
-        )
+        items.sort(key=image_quality_score, reverse=True)
 
-        # Avoid selecting multiple copies of the same URL.
         unique_items = []
         seen_urls = set()
 
@@ -767,7 +641,6 @@ def build_albums(candidates):
             seen_urls.add(image_url)
             unique_items.append(item)
 
-        # Build albums of exactly five images.
         while len(unique_items) >= ALBUM_SIZE:
             selected = unique_items[:ALBUM_SIZE]
             unique_items = unique_items[ALBUM_SIZE:]
@@ -779,16 +652,13 @@ def build_albums(candidates):
 
     random.shuffle(albums)
 
-    log.info(
-        "Created %d five-image albums.",
-        len(albums)
-    )
+    log.info("Created %d five-image albums.", len(albums))
 
     return albums
 
 
 # --------------------------------------------------
-# DOWNLOAD IMAGE
+# DOWNLOAD
 # --------------------------------------------------
 
 def download_image(image_url):
@@ -797,10 +667,7 @@ def download_image(image_url):
         timeout=REQUEST_TIMEOUT,
         stream=True,
         headers={
-            "User-Agent": (
-                "Mozilla/5.0 "
-                "(compatible; SouthGraphicsBot/2.0)"
-            )
+            "User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot)"
         },
     )
 
@@ -808,38 +675,27 @@ def download_image(image_url):
         response.raise_for_status()
 
         content_type = response.headers.get(
-            "Content-Type",
-            ""
+            "Content-Type", ""
         ).split(";")[0].lower()
 
         if not content_type.startswith("image/"):
             raise ValueError(
-                "URL did not return an image: "
-                + (content_type or "unknown")
+                "URL did not return an image: " + content_type
             )
 
         content = bytearray()
 
-        for chunk in response.iter_content(
-            chunk_size=64 * 1024
-        ):
-            if not chunk:
-                continue
-
-            content.extend(chunk)
+        for chunk in response.iter_content(64 * 1024):
+            if chunk:
+                content.extend(chunk)
 
             if len(content) > MAX_IMAGE_BYTES:
-                raise ValueError(
-                    "Image exceeds upload size limit."
-                )
+                raise ValueError("Image exceeds upload size limit.")
 
         if not content:
             raise ValueError("Downloaded image is empty.")
 
-        extension = (
-            mimetypes.guess_extension(content_type)
-            or ".jpg"
-        )
+        extension = mimetypes.guess_extension(content_type) or ".jpg"
 
         if extension == ".jpe":
             extension = ".jpg"
@@ -850,25 +706,41 @@ def download_image(image_url):
         response.close()
 
 
+def download_album_images(album):
+    downloaded = []
+
+    try:
+        for item in album["images"]:
+            image_file, extension = download_image(
+                item["image_url"]
+            )
+
+            downloaded.append((image_file, extension))
+
+        if len(downloaded) != ALBUM_SIZE:
+            raise ValueError("Album must contain exactly five images.")
+
+        return downloaded
+
+    except Exception:
+        for image_file, _ in downloaded:
+            image_file.close()
+
+        raise
+
+
 # --------------------------------------------------
-# ALBUM CAPTION
+# CAPTION
 # --------------------------------------------------
 
 def build_album_caption(album):
     images = album["images"]
     category = clean(album["category"])
 
-    first_title = clean_title(
-        images[0].get("title")
-    )
-
+    first_title = clean_title(images[0].get("title"))
     translated_title = translate_safely(first_title)
 
-    title = (
-        translated_title
-        or first_title
-        or "مجموعه طراحی گرافیک"
-    )
+    title = translated_title or first_title or "مجموعه طراحی گرافیک"
 
     parts = [
         f"🎨 <b>{html.escape(title)}</b>",
@@ -879,15 +751,11 @@ def build_album_caption(album):
 
     for index, item in enumerate(images, start=1):
         creator = clean(item.get("creator"))
-        license_name = clean(item.get("license"))
         source_url = clean(item.get("source_url"))
+        item_title = clean_title(item.get("title"))
 
-        item_title = clean_title(
-            item.get("title")
-        )
-
-        if len(item_title) > 45:
-            item_title = item_title[:42] + "..."
+        if len(item_title) > 40:
+            item_title = item_title[:37] + "..."
 
         line = (
             f"{index}. {html.escape(item_title)}"
@@ -900,11 +768,6 @@ def build_album_caption(album):
                 "منبع</a>"
             )
 
-        if license_name:
-            line += (
-                f" ({html.escape(license_name)})"
-            )
-
         parts.append(line)
 
     parts.extend([
@@ -914,7 +777,6 @@ def build_album_caption(album):
 
     caption = "\n".join(parts)
 
-    # Telegram album caption limit is 1024 characters.
     if len(caption) > 1024:
         parts = [
             f"🎨 <b>{html.escape(title)}</b>",
@@ -923,12 +785,10 @@ def build_album_caption(album):
         ]
 
         for index, item in enumerate(images, start=1):
-            creator = clean(item.get("creator"))
             source_url = clean(item.get("source_url"))
+            creator = clean(item.get("creator"))
 
-            line = (
-                f"{index}. {html.escape(creator)}"
-            )
+            line = f"{index}. {html.escape(creator)}"
 
             if source_url:
                 line += (
@@ -938,59 +798,66 @@ def build_album_caption(album):
 
             parts.append(line)
 
-        parts.append("#SouthGraphics")
-
         caption = "\n".join(parts)
 
     if len(caption) > 1024:
-        raise ValueError(
-            "Album caption exceeds Telegram's limit."
-        )
+        raise ValueError("Caption exceeds Telegram's 1024-character limit.")
 
     return caption
 
 
 # --------------------------------------------------
-# DOWNLOAD COMPLETE ALBUM
+# TEST MODE
 # --------------------------------------------------
 
-def download_album_images(album):
-    downloaded = []
+def test_album(album):
+    """
+    Download all five images and validate that they
+    are accessible and within the configured size limit.
+    Nothing is sent to Telegram.
+    """
+
+    images = download_album_images(album)
 
     try:
-        for item in album["images"]:
-            image_file, extension = download_image(
-                item["image_url"]
+        total_bytes = sum(
+            len(image_file.getvalue())
+            for image_file, _ in images
+        )
+
+        caption = build_album_caption(album)
+
+        log.info(
+            "TEST OK | Category: %s | Images: %d | "
+            "Total bytes: %d | Caption chars: %d",
+            album["category"],
+            len(images),
+            total_bytes,
+            len(caption),
+        )
+
+        for index, item in enumerate(album["images"], start=1):
+            log.info(
+                "TEST IMAGE %d | %s | %s | %s",
+                index,
+                item.get("title"),
+                item.get("source"),
+                item.get("license"),
             )
 
-            downloaded.append(
-                (image_file, extension)
-            )
+        return True
 
-        if len(downloaded) != ALBUM_SIZE:
-            raise ValueError(
-                "Album does not contain exactly five images."
-            )
-
-        return downloaded
-
-    except Exception:
-        for image_file, _ in downloaded:
-            try:
-                image_file.close()
-            except Exception:
-                pass
-
-        raise
+    finally:
+        for image_file, _ in images:
+            image_file.close()
 
 
 # --------------------------------------------------
-# PUBLISH ALBUM
+# PUBLISH MODE
 # --------------------------------------------------
 
 def publish_one_album(album):
     images = download_album_images(album)
-
     caption = build_album_caption(album)
 
     try:
@@ -1002,20 +869,14 @@ def publish_one_album(album):
         )
 
         if not result.get("success"):
-            raise RuntimeError(
-                "Album publication was not confirmed."
-            )
+            raise RuntimeError("Album publication was not confirmed.")
 
         if result.get("count") != ALBUM_SIZE:
-            raise RuntimeError(
-                "Telegram did not confirm all five images."
-            )
+            raise RuntimeError("Telegram did not confirm all five images.")
 
         return result
 
-    except Exception:
-        # publisher.py closes the files after its request.
-        # This is an additional safety cleanup.
+    finally:
         for image_file, _ in images:
             try:
                 if not image_file.closed:
@@ -1023,62 +884,52 @@ def publish_one_album(album):
             except Exception:
                 pass
 
-        raise
-
 
 # --------------------------------------------------
 # MAIN
 # --------------------------------------------------
 
 def main():
-    if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN secret is missing."
-        )
+    log.info("South Graphics v%s started.", VERSION)
+    log.info("TEST_MODE = %s", TEST_MODE)
 
-    if not CHANNEL_ID:
-        raise RuntimeError(
-            "CHANNEL_ID is missing."
-        )
+    if not TEST_MODE:
+        if not BOT_TOKEN:
+            raise RuntimeError("BOT_TOKEN secret is missing.")
+
+        if not CHANNEL_ID:
+            raise RuntimeError("CHANNEL_ID is missing.")
 
     history = load_history()
-
-    log.info(
-        "South Graphics v%s started.",
-        VERSION
-    )
 
     candidates = collect_candidates(history)
 
     if not candidates:
-        log.warning(
-            "No eligible images were found."
-        )
+        log.warning("No eligible images were found.")
         return
 
     albums = build_albums(candidates)
 
     if not albums:
-        log.warning(
-            "Not enough images to create a five-image album."
-        )
+        log.warning("Not enough images to create five-image albums.")
         return
 
+    tested = 0
     published = 0
     failed = 0
-
     category_counts = {}
 
     for album in albums:
-        if published >= MAX_POSTS_PER_RUN:
-            break
+        if TEST_MODE:
+            if tested >= MAX_POSTS_PER_RUN:
+                break
+        else:
+            if published >= MAX_POSTS_PER_RUN:
+                break
 
         category = album["category"]
 
-        if (
-            category_counts.get(category, 0)
-            >= MAX_PER_CATEGORY_PER_RUN
-        ):
+        if category_counts.get(category, 0) >= MAX_PER_CATEGORY_PER_RUN:
             continue
 
         image_ids = [
@@ -1086,62 +937,66 @@ def main():
             for item in album["images"]
         ]
 
-        # Prevent previously published images from being reused.
         if any(image_id in history for image_id in image_ids):
             continue
 
         try:
-            result = publish_one_album(album)
+            if TEST_MODE:
+                test_album(album)
+                tested += 1
 
-            # Save history only after Telegram confirms
-            # successful publication of all five images.
-            history.update(image_ids)
-            save_history(history)
+            else:
+                result = publish_one_album(album)
 
-            published += 1
+                history.update(image_ids)
+                save_history(history)
+
+                published += 1
+
+                log.info(
+                    "PUBLISHED ALBUM %d | Category: %s | "
+                    "Messages: %s",
+                    published,
+                    category,
+                    result.get("message_ids"),
+                )
 
             category_counts[category] = (
                 category_counts.get(category, 0) + 1
             )
 
-            log.info(
-                "Published album %d/%d | Category: %s | "
-                "Images: %d | Message IDs: %s",
-                published,
-                MAX_POSTS_PER_RUN,
-                category,
-                result["count"],
-                result["message_ids"],
-            )
-
-            if published < MAX_POSTS_PER_RUN:
-                time.sleep(POST_DELAY_SECONDS)
+            time.sleep(POST_DELAY_SECONDS)
 
         except Exception as exc:
             failed += 1
 
             log.exception(
-                "Album publication failed. Category: %s | Error: %s",
+                "Album processing failed. Category: %s | Error: %s",
                 category,
                 exc
             )
 
-    log.info(
-        "Run completed. Albums published: %d | "
-        "Images published: %d | Candidates: %d | "
-        "Failures: %d | Categories: %s",
-        published,
-        published * ALBUM_SIZE,
-        len(candidates),
-        failed,
-        category_counts,
-    )
+    if TEST_MODE:
+        log.info(
+            "TEST COMPLETE | Valid albums: %d | "
+            "Candidates: %d | Failures: %d",
+            tested,
+            len(candidates),
+            failed,
+        )
 
-    if published < MAX_POSTS_PER_RUN:
-        log.warning(
-            "Target was %d albums, but only %d were published.",
-            MAX_POSTS_PER_RUN,
+        log.info(
+            "TEST MODE: Nothing was published to Telegram."
+        )
+
+    else:
+        log.info(
+            "PUBLISH COMPLETE | Albums: %d | Images: %d | "
+            "Candidates: %d | Failures: %d",
             published,
+            published * ALBUM_SIZE,
+            len(candidates),
+            failed,
         )
 
 
