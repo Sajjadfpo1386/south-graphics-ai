@@ -1,9 +1,12 @@
 import logging
 from collections import defaultdict
 
-log = logging.getLogger("south-graphics.project-matcher")
+from license_checker import check_image_license
 
+VERSION = "1.1"
 ALBUM_SIZE = 5
+
+log = logging.getLogger("south-graphics.project-matcher")
 
 
 def clean_text(value):
@@ -11,7 +14,7 @@ def clean_text(value):
 
 
 def valid_project_image(item):
-    """Check whether an image has the required project metadata."""
+    """Validate project metadata and redistribution permission."""
 
     if not isinstance(item, dict):
         return False
@@ -22,30 +25,29 @@ def valid_project_image(item):
         "project_url",
         "image_url",
         "license",
+        "source",
+        "creator",
     ]
 
-    if not all(clean_text(item.get(field)) for field in required_fields):
+    for field in required_fields:
+        if not clean_text(item.get(field)):
+            return False
+
+    license_result = check_image_license(item)
+
+    if not license_result.get("allowed"):
         return False
 
-    # Do not assume that a publicly visible image can be republished.
-    if item.get("redistribution_allowed") is not True:
-        return False
+    # Permission is derived from the license checker,
+    # not trusted from unverified source metadata.
+    item["redistribution_allowed"] = True
+    item["license_check"] = license_result
 
     return True
 
 
 def group_project_images(images):
-    """
-    Group images only when they have an explicit shared project ID.
-
-    Each image must contain:
-        id
-        project_id
-        project_url
-        image_url
-        license
-        redistribution_allowed = True
-    """
+    """Group eligible images by source and explicit project ID."""
 
     projects = defaultdict(list)
 
@@ -64,46 +66,59 @@ def group_project_images(images):
 
 
 def build_project_albums(images):
-    """Return projects containing exactly five eligible images."""
+    """Build albums containing exactly five eligible project images."""
 
     grouped = group_project_images(images)
     albums = []
 
     for (source, project_id), project_images in grouped.items():
 
-        # Remove duplicate image IDs.
         unique_images = {}
+
         for image in project_images:
-            unique_images.setdefault(
-                clean_text(image.get("id")),
-                image
-            )
+            image_id = clean_text(image.get("id"))
+
+            if image_id:
+                unique_images.setdefault(image_id, image)
 
         project_images = list(unique_images.values())
 
         if len(project_images) < ALBUM_SIZE:
             continue
 
-        project_images.sort(
-            key=lambda item: (
-                -int(item.get("width") or 0)
-                * int(item.get("height") or 0)
-            )
-        )
-
-        selected_images = project_images[:ALBUM_SIZE]
-
-        # Every selected image must point to the same project URL.
         project_urls = {
             clean_text(image.get("project_url"))
-            for image in selected_images
+            for image in project_images
         }
 
         if len(project_urls) != 1:
             log.warning(
-                "Project %s has inconsistent project URLs.",
-                project_id
+                "Project %s rejected: inconsistent project URLs.",
+                project_id,
             )
+            continue
+
+        # Prefer larger images.
+        def resolution(image):
+            try:
+                width = int(image.get("width") or 0)
+                height = int(image.get("height") or 0)
+                return width * height
+            except (TypeError, ValueError):
+                return 0
+
+        project_images.sort(
+            key=resolution,
+            reverse=True,
+        )
+
+        selected_images = project_images[:ALBUM_SIZE]
+
+        # Recheck the selected five images.
+        if not all(
+            valid_project_image(image)
+            for image in selected_images
+        ):
             continue
 
         project_title = (
@@ -112,22 +127,23 @@ def build_project_albums(images):
             or "Untitled project"
         )
 
+        creator = clean_text(
+            selected_images[0].get("creator")
+        ) or "Unknown"
+
         albums.append({
             "project_id": project_id,
             "project_title": project_title,
-            "project_url": project_urls.pop(),
+            "project_url": next(iter(project_urls)),
             "source": source,
-            "creator": (
-                clean_text(selected_images[0].get("creator"))
-                or "Unknown"
-            ),
+            "creator": creator,
             "images": selected_images,
             "image_count": ALBUM_SIZE,
         })
 
     log.info(
-        "Found %d complete five-image projects.",
-        len(albums)
+        "Found %d eligible five-image projects.",
+        len(albums),
     )
 
     return albums
