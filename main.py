@@ -342,7 +342,7 @@ def commons_search(query, history):
         "gsrnamespace": 6,
         "gsrlimit": 50,
         "prop": "imageinfo",
-        "iiprop": "url|extmetadata",
+        "iiprop": "url|size|extmetadata",
         "iiurlwidth": 1600,
     }
 
