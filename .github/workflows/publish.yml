@@ -3,7 +3,8 @@ name: South Graphics Publisher
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 */6 * * *"
+
+  - cron: "7 * * * *"
 
 permissions:
   contents: write
@@ -27,7 +28,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-          MAX_POSTS_PER_RUN: "3"
+        MAX_POSTS_PER_RUN: "10"
         run: python main.py
 
       - name: Save published history
