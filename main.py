@@ -18,7 +18,7 @@ from publisher import publish_album
 from license_checker import check_image_license
 
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
@@ -33,8 +33,7 @@ OPENVERSE_URL = "https://api.openverse.org/v1/images/"
 COMMONS_URL = "https://commons.wikimedia.org/w/api.php"
 
 MAX_POSTS_PER_RUN = max(
-    1,
-    min(10, int(os.getenv("MAX_POSTS_PER_RUN", "10")))
+    1, min(10, int(os.getenv("MAX_POSTS_PER_RUN", "10")))
 )
 
 ALBUM_SIZE = 5
@@ -63,10 +62,7 @@ UNKNOWN_CREATORS = {
 }
 
 ALLOWED_OPENVERSE_LICENSES = {
-    "cc0",
-    "pdm",
-    "by",
-    "by-sa",
+    "cc0", "pdm", "by", "by-sa"
 }
 
 logging.basicConfig(
@@ -105,9 +101,9 @@ SEARCH_TERMS = [
 ]
 
 
-# --------------------------------------------------
+# ==================================================
 # HISTORY
-# --------------------------------------------------
+# ==================================================
 
 def load_history():
     try:
@@ -138,9 +134,9 @@ def save_history(history):
     os.replace(temporary_file, HISTORY_FILE)
 
 
-# --------------------------------------------------
+# ==================================================
 # TEXT
-# --------------------------------------------------
+# ==================================================
 
 def clean(value):
     text = str(value or "")
@@ -205,10 +201,7 @@ def good_description(value):
     if any(phrase in lower for phrase in bad_phrases):
         return False
 
-    if len(set(text)) < 8:
-        return False
-
-    return True
+    return len(set(text)) >= 8
 
 
 def translate_safely(value):
@@ -225,9 +218,9 @@ def translate_safely(value):
         return ""
 
 
-# --------------------------------------------------
+# ==================================================
 # IMAGE QUALITY
-# --------------------------------------------------
+# ==================================================
 
 def image_dimensions_ok(width, height):
     try:
@@ -273,9 +266,9 @@ def image_quality_score(item):
     return score
 
 
-# --------------------------------------------------
-# LICENSE METADATA
-# --------------------------------------------------
+# ==================================================
+# LICENSE
+# ==================================================
 
 def normalize_openverse_license(item):
     code = clean(item.get("license")).lower()
@@ -325,9 +318,9 @@ def check_permission_metadata(item):
     return True
 
 
-# --------------------------------------------------
+# ==================================================
 # OPENVERSE
-# --------------------------------------------------
+# ==================================================
 
 def make_openverse_item(raw, query):
     license_code = clean(raw.get("license")).lower()
@@ -407,9 +400,9 @@ def openverse_search_many(query, history):
     return found
 
 
-# --------------------------------------------------
+# ==================================================
 # WIKIMEDIA COMMONS
-# --------------------------------------------------
+# ==================================================
 
 def commons_search_many(query, history):
     params = {
@@ -428,9 +421,7 @@ def commons_search_many(query, history):
         COMMONS_URL,
         params=params,
         timeout=DISCOVERY_TIMEOUT,
-        headers={
-            "User-Agent": f"SouthGraphicsBot/{VERSION}"
-        },
+        headers={"User-Agent": f"SouthGraphicsBot/{VERSION}"},
     )
 
     response.raise_for_status()
@@ -526,9 +517,9 @@ def commons_search_many(query, history):
     return found
 
 
-# --------------------------------------------------
-# COLLECT
-# --------------------------------------------------
+# ==================================================
+# COLLECT CANDIDATES
+# ==================================================
 
 def collect_candidates(history):
     candidates = {}
@@ -592,14 +583,17 @@ def collect_candidates(history):
     pool = list(candidates.values())
     pool.sort(key=image_quality_score, reverse=True)
 
-    log.info("Collected %d unique eligible images.", len(pool))
+    log.info(
+        "Collected %d unique eligible images.",
+        len(pool)
+    )
 
     return pool
 
 
-# --------------------------------------------------
-# CATEGORIZATION AND ALBUMS
-# --------------------------------------------------
+# ==================================================
+# CATEGORIES AND ALBUMS
+# ==================================================
 
 def get_category(item):
     try:
@@ -657,9 +651,9 @@ def build_albums(candidates):
     return albums
 
 
-# --------------------------------------------------
+# ==================================================
 # DOWNLOAD
-# --------------------------------------------------
+# ==================================================
 
 def download_image(image_url):
     response = requests.get(
@@ -718,7 +712,9 @@ def download_album_images(album):
             downloaded.append((image_file, extension))
 
         if len(downloaded) != ALBUM_SIZE:
-            raise ValueError("Album must contain exactly five images.")
+            raise ValueError(
+                "Album must contain exactly five images."
+            )
 
         return downloaded
 
@@ -729,9 +725,9 @@ def download_album_images(album):
         raise
 
 
-# --------------------------------------------------
+# ==================================================
 # CAPTION
-# --------------------------------------------------
+# ==================================================
 
 def build_album_caption(album):
     images = album["images"]
@@ -740,7 +736,11 @@ def build_album_caption(album):
     first_title = clean_title(images[0].get("title"))
     translated_title = translate_safely(first_title)
 
-    title = translated_title or first_title or "مجموعه طراحی گرافیک"
+    title = (
+        translated_title
+        or first_title
+        or "مجموعه طراحی گرافیک"
+    )
 
     parts = [
         f"🎨 <b>{html.escape(title)}</b>",
@@ -801,22 +801,18 @@ def build_album_caption(album):
         caption = "\n".join(parts)
 
     if len(caption) > 1024:
-        raise ValueError("Caption exceeds Telegram's 1024-character limit.")
+        raise ValueError(
+            "Caption exceeds Telegram's 1024-character limit."
+        )
 
     return caption
 
 
-# --------------------------------------------------
+# ==================================================
 # TEST MODE
-# --------------------------------------------------
+# ==================================================
 
 def test_album(album):
-    """
-    Download all five images and validate that they
-    are accessible and within the configured size limit.
-    Nothing is sent to Telegram.
-    """
-
     images = download_album_images(album)
 
     try:
@@ -836,7 +832,10 @@ def test_album(album):
             len(caption),
         )
 
-        for index, item in enumerate(album["images"], start=1):
+        for index, item in enumerate(
+            album["images"],
+            start=1
+        ):
             log.info(
                 "TEST IMAGE %d | %s | %s | %s",
                 index,
@@ -852,9 +851,9 @@ def test_album(album):
             image_file.close()
 
 
-# --------------------------------------------------
-# PUBLISH MODE
-# --------------------------------------------------
+# ==================================================
+# PUBLISH
+# ==================================================
 
 def publish_one_album(album):
     images = download_album_images(album)
@@ -869,10 +868,14 @@ def publish_one_album(album):
         )
 
         if not result.get("success"):
-            raise RuntimeError("Album publication was not confirmed.")
+            raise RuntimeError(
+                "Album publication was not confirmed."
+            )
 
         if result.get("count") != ALBUM_SIZE:
-            raise RuntimeError("Telegram did not confirm all five images.")
+            raise RuntimeError(
+                "Telegram did not confirm all five images."
+            )
 
         return result
 
@@ -885,9 +888,9 @@ def publish_one_album(album):
                 pass
 
 
-# --------------------------------------------------
+# ==================================================
 # MAIN
-# --------------------------------------------------
+# ==================================================
 
 def main():
     log.info("South Graphics v%s started.", VERSION)
@@ -911,7 +914,9 @@ def main():
     albums = build_albums(candidates)
 
     if not albums:
-        log.warning("Not enough images to create five-image albums.")
+        log.warning(
+            "Not enough images to create five-image albums."
+        )
         return
 
     tested = 0
@@ -929,7 +934,10 @@ def main():
 
         category = album["category"]
 
-        if category_counts.get(category, 0) >= MAX_PER_CATEGORY_PER_RUN:
+        if (
+            category_counts.get(category, 0)
+            >= MAX_PER_CATEGORY_PER_RUN
+        ):
             continue
 
         image_ids = [
@@ -964,6 +972,9 @@ def main():
             category_counts[category] = (
                 category_counts.get(category, 0) + 1
             )
+
+            if TEST_MODE and tested >= MAX_POSTS_PER_RUN:
+                break
 
             time.sleep(POST_DELAY_SECONDS)
 
@@ -1002,4 +1013,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-```
