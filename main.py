@@ -12,7 +12,7 @@ import requests
 from translator import translate_text
 from categorizer import categorize
 
-VERSION = "1.7"
+VERSION = "1.8"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
 HISTORY_FILE = "published.json"
@@ -109,7 +109,7 @@ def openverse_search_many(query, history):
     params = {"q": query, "page_size": 20, "page": 1}
     response = requests.get(
         OPENVERSE_URL, params=params, timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": "SouthGraphicsBot/1.7 (graphic design discovery)"},
+        headers={"User-Agent": "SouthGraphicsBot/1.8 (graphic design discovery)"},
     )
     response.raise_for_status()
     found = []
@@ -130,7 +130,7 @@ def commons_search_many(query, history):
     }
     response = requests.get(
         COMMONS_URL, params=params, timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": "SouthGraphicsBot/1.7 (graphic design discovery; contact via GitHub)"},
+        headers={"User-Agent": "SouthGraphicsBot/1.8 (graphic design discovery; contact via GitHub)"},
     )
     response.raise_for_status()
     pages = response.json().get("query", {}).get("pages", {})
@@ -197,7 +197,7 @@ def collect_candidates(history):
 def download_image(image_url):
     response = requests.get(
         image_url, timeout=REQUEST_TIMEOUT, stream=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot/1.7)"},
+        headers={"User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot/1.8)"},
     )
     response.raise_for_status()
     content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
@@ -217,27 +217,40 @@ def download_image(image_url):
     return BytesIO(content), ext
 
 def build_caption(item, category):
-    title_en = item["title"]
-    desc_en = item["description"] or f"A graphic design work related to {category}."
-    title_fa = translate_text(title_en)
-    desc_fa = translate_text(desc_en)
+    title_en = clean(item.get("title"))
+    desc_en = clean(item.get("description"))
+    title_fa = clean(translate_text(title_en)) if title_en else ""
+    desc_fa = clean(translate_text(desc_en)) if desc_en else ""
+
+    # Compact, readable Telegram caption.
+    title = title_fa or title_en or "اثر گرافیکی"
+    description = desc_fa or desc_en
+    if description:
+        original_length = len(description)
+        description = description[:220].rstrip()
+        if original_length > 220:
+            description = description.rsplit(" ", 1)[0].rstrip() + "…"
+
+    creator = clean(item.get("creator")) or "نامشخص"
+    license_name = clean(item.get("license")) or "مجوز ثبت نشده"
+    source = clean(item.get("source")) or "منبع نامشخص"
+    source_url = clean(item.get("source_url"))
+
     parts = [
-        f"🎨 <b>{html.escape(title_fa or title_en)}</b>",
-        f"🏷 <b>دسته‌بندی:</b> {html.escape(category)}",
+        f"🎨 <b>{html.escape(title)}</b>",
+        f"🏷 {html.escape(category)}",
     ]
-    if title_fa and title_en.lower() != title_fa.lower():
-        parts.append(f"🔎 <b>عنوان اصلی:</b> {html.escape(title_en)}")
-    if desc_fa:
-        parts.append(f"\n📝 <b>معرفی اثر:</b>\n{html.escape(desc_fa[:550])}")
+    if description:
+        parts.append(f"\\n📝 {html.escape(description)}")
     parts.extend([
-        f"\n👤 <b>پدیدآورنده ثبت‌شده در منبع:</b> {html.escape(item['creator'])}",
-        f"📜 <b>مجوز:</b> {html.escape(item['license'])}",
-        f"🌐 <b>منبع:</b> {html.escape(item['source'])}",
-        f"🔗 <a href=\"{html.escape(item['source_url'], quote=True)}\">مشاهده اثر اصلی</a>",
-        "\n✨ ایده بگیر، یاد بگیر و خلاقیتت را گسترش بده.",
-        "\n#SouthGraphics #طراحی_گرافیک",
+        f"\\n👤 پدیدآورنده: {html.escape(creator)}",
+        f"📜 {html.escape(license_name)} | {html.escape(source)}",
     ])
-    return "\n".join(parts)[:1000]
+    if source_url:
+        parts.append(f'🔗 <a href="{html.escape(source_url, quote=True)}">مشاهده اثر اصلی</a>')
+    parts.append("\\n#SouthGraphics #طراحی_گرافیک")
+    return "\\n".join(parts)[:1000]
+
 
 def publish_photo(item, caption):
     image_file, extension = download_image(item["image_url"])
