@@ -683,4 +683,468 @@ def collect_candidates(history):
 
         except Exception as exc:
             log.warning(
-                "Commons error for '%s': %
+                "Commons error for '%s': %s",
+                query,
+                exc
+            )
+
+    pool = list(candidates.values())
+
+    pool.sort(
+        key=image_quality_score,
+        reverse=True
+    )
+
+    log.info(
+        "Collected %d unique eligible images.",
+        len(pool)
+    )
+
+    return pool
+
+
+# --------------------------------------------------
+# CATEGORY
+# --------------------------------------------------
+
+def get_category(item):
+    query = item.get("query") or "graphic design"
+
+    try:
+        result = clean(
+            categorize(
+                query,
+                item.get("title", ""),
+                item.get("description", "")
+            )
+        )
+
+        return result or "طراحی گرافیک"
+
+    except Exception as exc:
+        log.warning(
+            "Categorization failed for '%s': %s",
+            item.get("title"),
+            exc
+        )
+
+        return "طراحی گرافیک"
+
+
+# --------------------------------------------------
+# BUILD FIVE-IMAGE ALBUMS
+# --------------------------------------------------
+
+def build_albums(candidates):
+    categories = defaultdict(list)
+
+    for item in candidates:
+        category = get_category(item)
+
+        item["category"] = category
+
+        categories[category].append(item)
+
+    albums = []
+
+    for category, items in categories.items():
+        # Higher-quality images first.
+        items.sort(
+            key=image_quality_score,
+            reverse=True
+        )
+
+        # Avoid selecting multiple copies of the same URL.
+        unique_items = []
+        seen_urls = set()
+
+        for item in items:
+            image_url = clean(item.get("image_url"))
+
+            if not image_url or image_url in seen_urls:
+                continue
+
+            seen_urls.add(image_url)
+            unique_items.append(item)
+
+        # Build albums of exactly five images.
+        while len(unique_items) >= ALBUM_SIZE:
+            selected = unique_items[:ALBUM_SIZE]
+            unique_items = unique_items[ALBUM_SIZE:]
+
+            albums.append({
+                "category": category,
+                "images": selected,
+            })
+
+    random.shuffle(albums)
+
+    log.info(
+        "Created %d five-image albums.",
+        len(albums)
+    )
+
+    return albums
+
+
+# --------------------------------------------------
+# DOWNLOAD IMAGE
+# --------------------------------------------------
+
+def download_image(image_url):
+    response = requests.get(
+        image_url,
+        timeout=REQUEST_TIMEOUT,
+        stream=True,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 "
+                "(compatible; SouthGraphicsBot/2.0)"
+            )
+        },
+    )
+
+    try:
+        response.raise_for_status()
+
+        content_type = response.headers.get(
+            "Content-Type",
+            ""
+        ).split(";")[0].lower()
+
+        if not content_type.startswith("image/"):
+            raise ValueError(
+                "URL did not return an image: "
+                + (content_type or "unknown")
+            )
+
+        content = bytearray()
+
+        for chunk in response.iter_content(
+            chunk_size=64 * 1024
+        ):
+            if not chunk:
+                continue
+
+            content.extend(chunk)
+
+            if len(content) > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    "Image exceeds upload size limit."
+                )
+
+        if not content:
+            raise ValueError("Downloaded image is empty.")
+
+        extension = (
+            mimetypes.guess_extension(content_type)
+            or ".jpg"
+        )
+
+        if extension == ".jpe":
+            extension = ".jpg"
+
+        return BytesIO(content), extension
+
+    finally:
+        response.close()
+
+
+# --------------------------------------------------
+# ALBUM CAPTION
+# --------------------------------------------------
+
+def build_album_caption(album):
+    images = album["images"]
+    category = clean(album["category"])
+
+    first_title = clean_title(
+        images[0].get("title")
+    )
+
+    translated_title = translate_safely(first_title)
+
+    title = (
+        translated_title
+        or first_title
+        or "مجموعه طراحی گرافیک"
+    )
+
+    parts = [
+        f"🎨 <b>{html.escape(title)}</b>",
+        f"🏷 دسته‌بندی: {html.escape(category)}",
+        "",
+        "📂 مجموعه‌ای از ۵ اثر منتخب:",
+    ]
+
+    for index, item in enumerate(images, start=1):
+        creator = clean(item.get("creator"))
+        license_name = clean(item.get("license"))
+        source_url = clean(item.get("source_url"))
+
+        item_title = clean_title(
+            item.get("title")
+        )
+
+        if len(item_title) > 45:
+            item_title = item_title[:42] + "..."
+
+        line = (
+            f"{index}. {html.escape(item_title)}"
+            f" — {html.escape(creator)}"
+        )
+
+        if source_url:
+            line += (
+                f' | <a href="{html.escape(source_url, quote=True)}">'
+                "منبع</a>"
+            )
+
+        if license_name:
+            line += (
+                f" ({html.escape(license_name)})"
+            )
+
+        parts.append(line)
+
+    parts.extend([
+        "",
+        "#SouthGraphics #طراحی_گرافیک",
+    ])
+
+    caption = "\n".join(parts)
+
+    # Telegram album caption limit is 1024 characters.
+    if len(caption) > 1024:
+        parts = [
+            f"🎨 <b>{html.escape(title)}</b>",
+            f"🏷 {html.escape(category)}",
+            "",
+        ]
+
+        for index, item in enumerate(images, start=1):
+            creator = clean(item.get("creator"))
+            source_url = clean(item.get("source_url"))
+
+            line = (
+                f"{index}. {html.escape(creator)}"
+            )
+
+            if source_url:
+                line += (
+                    f' — <a href="{html.escape(source_url, quote=True)}">'
+                    "منبع</a>"
+                )
+
+            parts.append(line)
+
+        parts.append("#SouthGraphics")
+
+        caption = "\n".join(parts)
+
+    if len(caption) > 1024:
+        raise ValueError(
+            "Album caption exceeds Telegram's limit."
+        )
+
+    return caption
+
+
+# --------------------------------------------------
+# DOWNLOAD COMPLETE ALBUM
+# --------------------------------------------------
+
+def download_album_images(album):
+    downloaded = []
+
+    try:
+        for item in album["images"]:
+            image_file, extension = download_image(
+                item["image_url"]
+            )
+
+            downloaded.append(
+                (image_file, extension)
+            )
+
+        if len(downloaded) != ALBUM_SIZE:
+            raise ValueError(
+                "Album does not contain exactly five images."
+            )
+
+        return downloaded
+
+    except Exception:
+        for image_file, _ in downloaded:
+            try:
+                image_file.close()
+            except Exception:
+                pass
+
+        raise
+
+
+# --------------------------------------------------
+# PUBLISH ALBUM
+# --------------------------------------------------
+
+def publish_one_album(album):
+    images = download_album_images(album)
+
+    caption = build_album_caption(album)
+
+    try:
+        result = publish_album(
+            images=images,
+            caption=caption,
+            bot_token=BOT_TOKEN,
+            channel_id=CHANNEL_ID,
+        )
+
+        if not result.get("success"):
+            raise RuntimeError(
+                "Album publication was not confirmed."
+            )
+
+        if result.get("count") != ALBUM_SIZE:
+            raise RuntimeError(
+                "Telegram did not confirm all five images."
+            )
+
+        return result
+
+    except Exception:
+        # publisher.py closes the files after its request.
+        # This is an additional safety cleanup.
+        for image_file, _ in images:
+            try:
+                if not image_file.closed:
+                    image_file.close()
+            except Exception:
+                pass
+
+        raise
+
+
+# --------------------------------------------------
+# MAIN
+# --------------------------------------------------
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN secret is missing."
+        )
+
+    if not CHANNEL_ID:
+        raise RuntimeError(
+            "CHANNEL_ID is missing."
+        )
+
+    history = load_history()
+
+    log.info(
+        "South Graphics v%s started.",
+        VERSION
+    )
+
+    candidates = collect_candidates(history)
+
+    if not candidates:
+        log.warning(
+            "No eligible images were found."
+        )
+        return
+
+    albums = build_albums(candidates)
+
+    if not albums:
+        log.warning(
+            "Not enough images to create a five-image album."
+        )
+        return
+
+    published = 0
+    failed = 0
+
+    category_counts = {}
+
+    for album in albums:
+        if published >= MAX_POSTS_PER_RUN:
+            break
+
+        category = album["category"]
+
+        if (
+            category_counts.get(category, 0)
+            >= MAX_PER_CATEGORY_PER_RUN
+        ):
+            continue
+
+        image_ids = [
+            item["id"]
+            for item in album["images"]
+        ]
+
+        # Prevent previously published images from being reused.
+        if any(image_id in history for image_id in image_ids):
+            continue
+
+        try:
+            result = publish_one_album(album)
+
+            # Save history only after Telegram confirms
+            # successful publication of all five images.
+            history.update(image_ids)
+            save_history(history)
+
+            published += 1
+
+            category_counts[category] = (
+                category_counts.get(category, 0) + 1
+            )
+
+            log.info(
+                "Published album %d/%d | Category: %s | "
+                "Images: %d | Message IDs: %s",
+                published,
+                MAX_POSTS_PER_RUN,
+                category,
+                result["count"],
+                result["message_ids"],
+            )
+
+            if published < MAX_POSTS_PER_RUN:
+                time.sleep(POST_DELAY_SECONDS)
+
+        except Exception as exc:
+            failed += 1
+
+            log.exception(
+                "Album publication failed. Category: %s | Error: %s",
+                category,
+                exc
+            )
+
+    log.info(
+        "Run completed. Albums published: %d | "
+        "Images published: %d | Candidates: %d | "
+        "Failures: %d | Categories: %s",
+        published,
+        published * ALBUM_SIZE,
+        len(candidates),
+        failed,
+        category_counts,
+    )
+
+    if published < MAX_POSTS_PER_RUN:
+        log.warning(
+            "Target was %d albums, but only %d were published.",
+            MAX_POSTS_PER_RUN,
+            published,
+        )
+
+
+if __name__ == "__main__":
+    main()
+```
