@@ -6,8 +6,9 @@ import html
 import requests
 from translator import translate_text
 from categorizer import categorize
+from portfolio_publisher import publish_portfolio
 
-VERSION = "1.2"
+VERSION = "1.3"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
 HISTORY_FILE = "published.json"
@@ -165,6 +166,11 @@ def main():
         raise RuntimeError("BOT_TOKEN secret is missing.")
     if not CHANNEL_ID:
         raise RuntimeError("CHANNEL_ID is missing.")
+    # Publish one queued Behance/Dribbble portfolio introduction when available.
+    # If the queue is empty (or no eligible link succeeds), fall back to image sources.
+    if publish_portfolio(BOT_TOKEN, CHANNEL_ID):
+        return
+
     history = load_history()
     for query in SEARCH_TERMS:
         item = get_candidate(query, history)
