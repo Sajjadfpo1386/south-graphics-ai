@@ -12,7 +12,7 @@ import requests
 from translator import translate_text
 from categorizer import categorize
 
-VERSION = "1.6"
+VERSION = "1.7"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
 HISTORY_FILE = "published.json"
@@ -53,7 +53,20 @@ def save_history(history):
     os.replace(tmp, HISTORY_FILE)
 
 def clean(value):
-    return " ".join(html.unescape(str(value or "")).split()).strip()
+    """Convert Commons/Openverse metadata (sometimes HTML) into plain text."""
+    text = str(value or "")
+    # Remove active/non-visible blocks before stripping the remaining markup.
+    text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", text)
+    # Keep anchor contents (the artist name), but never expose the HTML tag/URL.
+    text = re.sub(r"(?s)<[^>]*>", " ", text)
+    # Metadata may contain nested/double-escaped entities.
+    for _ in range(2):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = re.sub(r"<[^>]*>", " ", text)
+    return " ".join(text.split()).strip()
 
 def acceptable_license(value):
     lic = clean(value).lower()
@@ -96,7 +109,7 @@ def openverse_search_many(query, history):
     params = {"q": query, "page_size": 20, "page": 1}
     response = requests.get(
         OPENVERSE_URL, params=params, timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": "SouthGraphicsBot/1.6 (graphic design discovery)"},
+        headers={"User-Agent": "SouthGraphicsBot/1.7 (graphic design discovery)"},
     )
     response.raise_for_status()
     found = []
@@ -117,7 +130,7 @@ def commons_search_many(query, history):
     }
     response = requests.get(
         COMMONS_URL, params=params, timeout=DISCOVERY_TIMEOUT,
-        headers={"User-Agent": "SouthGraphicsBot/1.6 (graphic design discovery; contact via GitHub)"},
+        headers={"User-Agent": "SouthGraphicsBot/1.7 (graphic design discovery; contact via GitHub)"},
     )
     response.raise_for_status()
     pages = response.json().get("query", {}).get("pages", {})
@@ -184,7 +197,7 @@ def collect_candidates(history):
 def download_image(image_url):
     response = requests.get(
         image_url, timeout=REQUEST_TIMEOUT, stream=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot/1.6)"},
+        headers={"User-Agent": "Mozilla/5.0 (compatible; SouthGraphicsBot/1.7)"},
     )
     response.raise_for_status()
     content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
@@ -217,7 +230,7 @@ def build_caption(item, category):
     if desc_fa:
         parts.append(f"\n📝 <b>معرفی اثر:</b>\n{html.escape(desc_fa[:550])}")
     parts.extend([
-        f"\n👤 <b>طراح / پدیدآورنده:</b> {html.escape(item['creator'])}",
+        f"\n👤 <b>پدیدآورنده ثبت‌شده در منبع:</b> {html.escape(item['creator'])}",
         f"📜 <b>مجوز:</b> {html.escape(item['license'])}",
         f"🌐 <b>منبع:</b> {html.escape(item['source'])}",
         f"🔗 <a href=\"{html.escape(item['source_url'], quote=True)}\">مشاهده اثر اصلی</a>",
